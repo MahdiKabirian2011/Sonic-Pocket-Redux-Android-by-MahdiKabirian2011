@@ -1,0 +1,115 @@
+name: Build Sonic Pocket Redux for Android
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out private repository
+        uses: actions/checkout@v4
+
+      - name: Check required source archive
+        shell: bash
+        run: |
+          test -f SonicPocketRedux-ImportROM-source.zip || { echo "::error::Upload SonicPocketRedux-ImportROM-source.zip to the repository root."; exit 1; }
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK, NDK and CMake
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager was not found"
+            exit 1
+          fi
+          export PATH="$(dirname "$SDKMANAGER"):$SDK_ROOT/platform-tools:$PATH"
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          set -o pipefail
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.31.6"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Unpack source
+        shell: bash
+        run: |
+          mkdir -p work
+          unzip -q SonicPocketRedux-ImportROM-source.zip -d work
+          SOURCE_DIR="$(find work -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          test -n "$SOURCE_DIR"
+          echo "SOURCE_DIR=$GITHUB_WORKSPACE/$SOURCE_DIR" >> "$GITHUB_ENV"
+
+      - name: Fix Android touch input variable scope
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          source = Path(os.environ["SOURCE_DIR"])
+          file = source / "src/apps/sonic_pocket.cpp"
+          code = file.read_text()
+          old = "\t// Runs one frame of the game with the buttons as they are now.\n\tauto run_frame = [&]() {"
+          new = "\tuint8_t touch_buttons = 0;\n\n" + old
+          assert code.count(old) == 1, "Could not find run_frame declaration"
+          code = code.replace(old, new, 1)
+          old2 = "\tstd::unordered_map<SDL_FingerID, uint8_t> touch_fingers;\n\tuint8_t touch_buttons = 0;"
+          new2 = "\tstd::unordered_map<SDL_FingerID, uint8_t> touch_fingers;"
+          assert code.count(old2) == 1, "Could not find original touch_buttons declaration"
+          code = code.replace(old2, new2, 1)
+          file.write_text(code)
+          print("Touch input variable scope fixed.")
+          PY
+
+      - name: Fetch SDL3 source
+        shell: bash
+        run: |
+          cd "$SOURCE_DIR"
+          git clone --depth 1 --branch release-3.4.8 \
+            https://github.com/libsdl-org/SDL.git android/SDL
+
+      - name: Build Android APK
+        shell: bash
+        run: |
+          cd "$SOURCE_DIR"
+          gradle -p android --no-daemon --stacktrace assembleDebug
+
+      - name: Verify APK exists and print checksum
+        shell: bash
+        run: |
+          APK="$SOURCE_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          sha256sum "$APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SonicPocketRedux-Android-debug
+          path: ${{ env.SOURCE_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
